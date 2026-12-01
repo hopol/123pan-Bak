@@ -69,7 +69,6 @@ class TestComputeFileMd5Progress:
 
     def test_up_load_passes_validation_callback(self, tmp_path):
         """up_load 将 validation_callback 传给 MD5 计算。"""
-        svc = UploadService(MagicMock())
         f = tmp_path / "f.bin"
         f.write_bytes(b"x" * 100)
 
@@ -150,9 +149,8 @@ class TestUploadThreadValidationStatus:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6.QtWidgets import QApplication
 
-        _app = QApplication.instance() or QApplication([])
+        QApplication.instance() or QApplication([])
 
-        from src.app.common.i18n import tr
         from src.app.tasks.transfer_tasks import UploadTask, UploadThread
 
         f = tmp_path / "f.bin"
@@ -186,6 +184,12 @@ class TestUploadThreadValidationStatus:
         thread.run()
 
         assert received_parent_ids == [task.target_dir_id]
-        assert any(s.startswith(tr("transfer.status_validating", "校验中")) for s in statuses)
-        assert any(s == tr("transfer.status_uploading", "上传中") for s in statuses)
-        assert any(s == tr("transfer.status_completed", "已完成") for s in statuses)
+        from src.app.common.transfer_store import (
+            STATUS_COMPLETED,
+            STATUS_UPLOADING,
+            STATUS_VALIDATING,
+        )
+
+        assert any(s == STATUS_VALIDATING for s in statuses)
+        assert any(s == STATUS_UPLOADING for s in statuses)
+        assert any(s == STATUS_COMPLETED for s in statuses)

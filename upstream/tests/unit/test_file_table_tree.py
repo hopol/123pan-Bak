@@ -13,17 +13,14 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from types import SimpleNamespace
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QLabel, QTreeWidget
 
-from qfluentwidgets import FluentIcon as FIF, TableWidget
+from qfluentwidgets import FluentIcon as FIF, TableView
 
 from src.app.view.file_table import FileTableManager, format_date_text
 from src.app.view.file_tree import FileTreeManager
 from src.app.view.icons import icon
-from src.app.api.model import ApiCode, ApiReturnModel
-from src.app.tasks.file_tasks import CheckDownloadTrafficTask
-from src.app.tasks.signals import _DownloadTrafficSignals
 
 
 @pytest.fixture(scope="module")
@@ -42,35 +39,45 @@ def _sample_items():
     ]
 
 
+def _make_table():
+    table = TableView()
+    mgr = FileTableManager(table, QLabel())
+    return table, mgr
+
+
+def _cell_text(table, row, column):
+    return table.model().index(row, column).data(Qt.ItemDataRole.DisplayRole)
+
+
+def _cell_icon(table, row, column):
+    return table.model().index(row, column).data(Qt.ItemDataRole.DecorationRole)
+
+
 class TestFileTableManager:
     def test_render_rows(self, qapp):
-        table = TableWidget()
-        table.setColumnCount(4)
-        mgr = FileTableManager(table, QLabel())
+        table, mgr = _make_table()
         mgr.set_items(_sample_items())
-        assert table.rowCount() == 3
+        assert table.model().rowCount() == 3
         # 原序渲染：不排序
-        assert table.item(0, 0).text() == "bbb.txt"
+        assert _cell_text(table, 0, 0) == "bbb.txt"
         # 数据缓存与索引
         assert len(mgr.current_items) == 3
         assert mgr.find_by_id(2)["FileName"] == "文件夹A"
         assert mgr.find_by_id(999) is None
 
     def test_name_has_no_tooltip(self, qapp):
-        """名称单元格不再设置悬停提示（文件名已完整显示，提示属于冗余信息）。"""
-        table = TableWidget()
-        table.setColumnCount(4)
-        mgr = FileTableManager(table, QLabel())
+        """模型不提供 ToolTipRole，避免冗余提示。"""
+        table, mgr = _make_table()
         long_name = "这是一个非常长的文件名用来测试悬停提示功能是否正常工作" * 3
         mgr.set_items([{"FileId": 1, "FileName": long_name, "Type": 0,
                         "Size": 100, "UpdateAt": 1700000000}])
-        item = table.item(0, 0)
-        assert item.toolTip() in ("", None)
+        tooltip = table.model().index(0, 0).data(
+            Qt.ItemDataRole.ToolTipRole
+        )
+        assert tooltip in ("", None)
 
     def test_file_icons_follow_extension(self, qapp):
-        table = TableWidget()
-        table.setColumnCount(4)
-        mgr = FileTableManager(table, QLabel())
+        table, mgr = _make_table()
         mgr.set_items([
             {"FileId": 1, "FileName": "photo.PNG", "Type": 0},
             {"FileId": 2, "FileName": "source.py", "Type": 0},
@@ -79,11 +86,11 @@ class TestFileTableManager:
             {"FileId": 5, "FileName": "folder.mp3", "Type": 1},
         ])
 
-        assert table.item(0, 0).icon().cacheKey() == icon(FIF.PHOTO).cacheKey()
-        assert table.item(1, 0).icon().cacheKey() == icon(FIF.CODE).cacheKey()
-        assert table.item(2, 0).icon().cacheKey() == icon(FIF.ZIP_FOLDER).cacheKey()
-        assert table.item(3, 0).icon().cacheKey() == icon(FIF.DOCUMENT).cacheKey()
-        assert table.item(4, 0).icon().cacheKey() == icon(FIF.FOLDER).cacheKey()
+        assert _cell_icon(table, 0, 0).cacheKey() == icon(FIF.PHOTO).cacheKey()
+        assert _cell_icon(table, 1, 0).cacheKey() == icon(FIF.CODE).cacheKey()
+        assert _cell_icon(table, 2, 0).cacheKey() == icon(FIF.ZIP_FOLDER).cacheKey()
+        assert _cell_icon(table, 3, 0).cacheKey() == icon(FIF.DOCUMENT).cacheKey()
+        assert _cell_icon(table, 4, 0).cacheKey() == icon(FIF.FOLDER).cacheKey()
 
     def test_name_column_interactive(self, qapp):
         """文件表格名称列允许用户手动调整宽度。"""
@@ -98,6 +105,20 @@ class TestFileTableManager:
         )
         # 默认宽度为 320
         assert header.sectionSize(0) == 320
+        panel.deleteLater()
+
+    def test_selected_rows_map_to_model_items(self, qapp):
+        """文件操作通过选中行读取 model 数据，不能再依赖 QTableWidgetItem。"""
+        from src.app.view.file_interface import FileInterface
+
+        panel = FileInterface()
+        panel._table_mgr.set_items(_sample_items())
+        panel.fileTable.selectRow(2)
+
+        assert panel._getSelectedRows() == [2]
+        assert panel._table_mgr.file_id_at(2) == 3
+        assert panel._table_mgr.file_name_at(2) == "aaa.jpg"
+        assert panel._table_mgr.file_type_at(2) == 0
         panel.deleteLater()
 
     def test_drag_drop_handlers_not_shadowed_by_qwidget(self, qapp):
@@ -115,98 +136,30 @@ class TestFileTableManager:
         assert FileInterface.dragMoveEvent == FileActionsMixin.dragMoveEvent
         assert FileInterface.dropEvent == FileActionsMixin.dropEvent
 
-    def test_download_traffic_confirmation(self, qapp, mocker):
-        from src.app.view.file_interface import FileInterface
-
-        panel = FileInterface()
-        panel._download_traffic_checking = True
-        panel.downloadButton.setEnabled(False)
+    def test_malformed_items_do_not_break_rendering(self, qapp):
+        """服务端字段缺失/非法时不应导致整个文件列表渲染失败。"""
+        table, mgr = _make_table()
         items = [
-            {"file_id": 42, "file_name": "demo.bin", "file_size": 1024**3}
+            {"FileId": None, "FileName": "bad.txt", "Type": None,
+             "Size": "not-a-number"},
+            {"FileId": "2", "FileName": "ok.txt", "Type": "0", "Size": "1024"},
         ]
-        message_box = mocker.patch("src.app.view.file_actions.MessageBox")
-        message_box.return_value.exec.return_value = True
-        queue_downloads = mocker.patch.object(panel, "_queueDownloadItems")
-
-        panel._onDownloadTrafficChecked(
-            {
-                "originalRemainTraffic": 5 * 1024**3,
-                "originalFileSize": 1024**3,
-                "clientFileSize": 512 * 1024**2,
-                "isTrafficExceeded": False,
-                "isBlocked": False,
-            },
-            "",
-            items,
-        )
-
-        content = message_box.call_args.args[1]
-        assert "5.0 GB" in content
-        assert "1.0 GB" in content
-        assert "4.0 GB" in content
-        assert "-1.0 GB" not in content
-        assert "512.0 MB" in content
-        assert panel.downloadButton.isEnabled()
-        queue_downloads.assert_called_once_with(items)
-        panel.deleteLater()
-
-    def test_download_traffic_confirmation_handles_negative_remaining(self, qapp, mocker):
-        from src.app.view.file_interface import FileInterface
-
-        panel = FileInterface()
-        message_box = mocker.patch("src.app.view.file_actions.MessageBox")
-        message_box.return_value.exec.return_value = False
-
-        panel._onDownloadTrafficChecked(
-            {
-                "originalRemainTraffic": 492 * 1024**2,
-                "originalFileSize": 14 * 1024**3,
-                "clientFileSize": 7 * 1024**3,
-                "isTrafficExceeded": False,
-                "isBlocked": False,
-            },
-            "",
-            [{"file_id": 42, "file_name": "demo.bin", "file_size": 14 * 1024**3}],
-        )
-
-        content = message_box.call_args.args[1]
-        assert "下载后预计剩余原始流量：-13.52 GB" in content
-        assert "本次下载预计会超出剩余流量。" in content
-        panel.deleteLater()
-
-    def test_vip_download_skips_traffic_check(self, qapp):
-        pan = SimpleNamespace(
-            get_user_info=lambda: ApiReturnModel(
-                code=0, api_code=0, api_code_enum=ApiCode.success, msg="",
-                data=SimpleNamespace(vip=True),
-            ),
-            check_download_traffic=lambda _: (_ for _ in ()).throw(
-                AssertionError("VIP 不应调用流量检查接口")
-            ),
-        )
-        received = []
-        signals = _DownloadTrafficSignals()
-        signals.finished.connect(lambda data, error: received.append((data, error)))
-
-        CheckDownloadTrafficTask(pan, [42], signals).run()
-
-        assert received == [({"unlimited": True}, "")]
+        mgr.set_items(mgr.sort(items))
+        assert table.model().rowCount() == 2
+        assert _cell_text(table, 0, 2) == "0 B"
+        assert _cell_text(table, 1, 2) == "1.0 KB"
 
     def test_sort_folders_first(self, qapp):
-        table = TableWidget()
-        table.setColumnCount(4)
-        mgr = FileTableManager(table, QLabel())
+        table, mgr = _make_table()
         mgr.sort_mode = FileTableManager.SORT_NAME
         mgr.sort_ascending = True
         mgr.set_items(mgr.sort(_sample_items()))
-        assert table.item(0, 0).text() == "文件夹A"
-        assert table.item(1, 0).text() == "aaa.jpg"
-        assert table.item(2, 0).text() == "bbb.txt"
+        assert _cell_text(table, 0, 0) == "文件夹A"
+        assert _cell_text(table, 1, 0) == "aaa.jpg"
+        assert _cell_text(table, 2, 0) == "bbb.txt"
 
     def test_sort_by_size(self, qapp):
-        table = TableWidget()
-        table.setColumnCount(4)
-        mgr = FileTableManager(table, QLabel())
+        table, mgr = _make_table()
         mgr.sort_mode = FileTableManager.SORT_SIZE
         mgr.sort_ascending = False
         sorted_items = mgr.sort(_sample_items())
@@ -215,24 +168,21 @@ class TestFileTableManager:
         assert sorted_items[2]["FileName"] == "aaa.jpg"
 
     def test_search_filter(self, qapp):
-        table = TableWidget()
-        table.setColumnCount(4)
-        mgr = FileTableManager(table, QLabel())
+        table, mgr = _make_table()
         mgr.set_items(_sample_items())
         mgr.search_text = "aaa"
         mgr.apply_search(False)
-        assert table.rowCount() == 1
-        assert table.item(0, 0).text() == "aaa.jpg"
+        assert table.model().rowCount() == 1
+        assert _cell_text(table, 0, 0) == "aaa.jpg"
         # 清空搜索恢复完整列表
         mgr.search_text = ""
         mgr.apply_search(False)
-        assert table.rowCount() == 3
+        assert table.model().rowCount() == 3
         # 过滤不覆盖完整缓存
         assert len(mgr.current_items) == 3
 
     def test_empty_state(self, qapp):
-        table = TableWidget()
-        table.setColumnCount(4)
+        table = TableView()
         label = QLabel()
         mgr = FileTableManager(table, label)
         mgr.set_items([])
@@ -323,6 +273,21 @@ class TestFileTreeManager:
         mgr.update_folders(0, [{"FileId": 10, "FileName": "子目录"}])
         child = mgr.find_item(10)
         assert mgr.build_path_stack(child) == [(0, "根目录"), (10, "子目录")]
+
+    def test_lazy_load_error_allows_retry(self, qapp):
+        """加载失败后应恢复占位符，再次展开可重新发起加载。"""
+        mgr = FileTreeManager(QTreeWidget())
+        mgr.init_tree()
+        mgr.update_folders(0, [{"FileId": 10, "FileName": "子目录"}])
+        child = mgr.find_item(10)
+
+        calls = []
+        mgr.ensure_loaded(child, lambda d, i: calls.append(d))
+        mgr.on_folder_loaded(child, 10, [], "network error")
+        assert calls == [10]
+        # 失败后状态重置，允许重试
+        mgr.ensure_loaded(child, lambda d, i: calls.append(d))
+        assert calls == [10, 10]
 
     def test_lazy_load(self, qapp):
         mgr = FileTreeManager(QTreeWidget())

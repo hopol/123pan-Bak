@@ -10,6 +10,7 @@ the Free Software Foundation, either version 3 of the License, or
 
 from PySide6.QtWidgets import (
     QWidget,
+    QAbstractItemView,
     QVBoxLayout,
     QLabel,
     QTableWidgetItem,
@@ -17,7 +18,9 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
 )
 
-from PySide6.QtCore import Qt, QTimer
+import time
+
+from PySide6.QtCore import Qt, QTimer, Slot
 
 from qfluentwidgets import FluentIcon as FIF
 from qfluentwidgets import (
@@ -36,13 +39,22 @@ from ..common.utils import (
 from ..common.config import ConfigManager
 from ..common.transfer_store import (
     TransferStore,
-    STATUS_QUEUED,
-    STATUS_RUNNING,
+    STATUS_CANCELLED,
+    STATUS_COMPLETED,
+    STATUS_DOWNLOADING,
     STATUS_FAILED,
+    STATUS_PAUSED,
+    STATUS_QUEUED,
+    STATUS_RESUMING,
+    STATUS_RUNNING,
+    STATUS_UPLOADING,
+    STATUS_VALIDATING,
+    STATUS_WAITING,
 )
 
 from ..common.log import get_logger
 from ..common.i18n import tr
+from ..common.traffic_notice import is_traffic_related_error
 
 from ..tasks.transfer_tasks import (
     UploadTask,
@@ -50,8 +62,9 @@ from ..tasks.transfer_tasks import (
     UploadThread,
     DownloadThread,
 )
-from .transfer_table import TransferTableMixin
+from .transfer_table import TransferTableMixin, transfer_status_text
 from .dialogs import DuplicateFileDialog
+from .traffic_notice import show_traffic_limit_notice
 
 logger = get_logger(__name__)
 
@@ -79,6 +92,8 @@ class TransferInterface(QWidget, TransferTableMixin):
         # 避免在 UI 线程长时间 wait，也避免在运行中被 GC 销毁
         self._retiring_threads = []
         self.pan = None  # Pan123实例
+        # 流量限制公告提示时间（避免批量失败时连续弹窗）
+        self._traffic_notice_shown_at = 0.0
 
         # 传输任务持久化（历史记录 / 断点续传）
         self._store = TransferStore()
@@ -95,11 +110,11 @@ class TransferInterface(QWidget, TransferTableMixin):
             "maxConcurrentDownloads", _DEFAULT_MAX_CONCURRENT
         )
 
-        # 总速度汇总定时刷新（每秒）
+        # 总速度汇总定时刷新（每秒）。默认不启动，首次添加任务时再启动，
+        # 任务清空后自动停止，避免界面空闲时持续唤醒主线程。
         self._speed_timer = QTimer(self)
         self._speed_timer.setInterval(1000)
         self._speed_timer.timeout.connect(self.__update_total_speed)
-        self._speed_timer.start()
 
         self.__createTopBar()
         self.__createContent()
@@ -111,6 +126,31 @@ class TransferInterface(QWidget, TransferTableMixin):
         # 应用代理和速度限制配置
         self._apply_proxy_settings()
         self._apply_speed_settings()
+
+    def reset_for_account(self):
+        """切换/退出账号时清理旧账号的传输状态。
+
+        旧账号的活动任务和断点信息不能用于新账号，必须取消线程并清空，
+        否则旧任务会在新账号下继续执行或恢复。历史记录保留。
+        """
+        self.shutdown()
+        self._pending_upload_queue.clear()
+        self._pending_download_queue.clear()
+        self.upload_tasks.clear()
+        self.download_tasks.clear()
+        self._active_upload_count = 0
+        self._active_download_count = 0
+        self.pan = None
+        self._speed_timer.stop()
+        try:
+            self._store.clear_active_tasks()
+        except Exception as e:
+            logger.error("清理旧账号传输任务失败: %s", e)
+        self.uploadTable.setRowCount(0)
+        self.downloadTable.setRowCount(0)
+        self.uploadEmptyLabel.setVisible(True)
+        self.downloadEmptyLabel.setVisible(True)
+        logger.info("已清理旧账号的传输任务")
 
     def update_concurrent_limits(self, max_uploads=None, max_downloads=None):
         """动态更新并发传输上限（由设置页面触发）。"""
@@ -250,6 +290,7 @@ class TransferInterface(QWidget, TransferTableMixin):
             default_widths={0: 260, 1: 80, 2: 100, 3: 100, 4: 160, 5: 60, 6: 90, 7: 140},
         )
 
+        self.__add_batch_controls(self.uploadLayout, self.uploadTable, "upload")
         self.uploadLayout.addWidget(self.uploadTable)
         self.uploadEmptyLabel = self.__make_empty_label(
             tr("transfer.state_empty", "暂无上传任务"), self.uploadFrame
@@ -278,6 +319,7 @@ class TransferInterface(QWidget, TransferTableMixin):
             default_widths={0: 260, 1: 80, 2: 100, 3: 100, 4: 160, 5: 60, 6: 90, 7: 140},
         )
 
+        self.__add_batch_controls(self.downloadLayout, self.downloadTable, "download")
         self.downloadLayout.addWidget(self.downloadTable)
         self.downloadEmptyLabel = self.__make_empty_label(
             tr("transfer.state_empty_dl", "暂无下载任务"), self.downloadFrame
@@ -334,6 +376,50 @@ class TransferInterface(QWidget, TransferTableMixin):
         self.mainLayout.addWidget(self.downloadFrame)
         self.mainLayout.addWidget(self.historyFrame)
 
+    def __add_batch_controls(self, layout, table, task_type):
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.MultiSelection)
+        action_bar = QHBoxLayout()
+        select_all = PushButton(tr("transfer.select_all", "全选"))
+        select_all.clicked.connect(table.selectAll)
+        action_bar.addWidget(select_all)
+        for action, label in (
+            ("pause", tr("transfer.batch_pause", "批量暂停")),
+            ("start", tr("transfer.batch_start", "批量开始")),
+            ("delete", tr("transfer.batch_delete", "批量删除")),
+        ):
+            button = PushButton(label)
+            button.setEnabled(False)
+            table.itemSelectionChanged.connect(
+                lambda b=button: b.setEnabled(table.selectionModel().hasSelection())
+            )
+            button.clicked.connect(
+                lambda _, a=action: self.__apply_batch_action(table, task_type, a)
+            )
+            action_bar.addWidget(button)
+        action_bar.addStretch()
+        layout.addLayout(action_bar)
+
+    def __apply_batch_action(self, table, task_type, action):
+        tasks = self.upload_tasks if task_type == "upload" else self.download_tasks
+        rows = sorted(index.row() for index in table.selectionModel().selectedRows())
+        selected = [tasks[row] for row in rows]
+        if action == "delete":
+            self.__remove_tasks(selected, task_type)
+            return
+
+        for task in selected:
+            if action == "pause" and task.status in (
+                STATUS_UPLOADING, STATUS_DOWNLOADING,
+                STATUS_RESUMING, STATUS_QUEUED,
+            ):
+                self._pause_task(task, task_type)
+            elif action == "start":
+                if task.status == STATUS_PAUSED:
+                    self._resume_task(task, task_type)
+                elif task.status == STATUS_FAILED:
+                    self._retry_task(task, task_type)
+
     def __initWidget(self):
         StyleSheet.VIEW_INTERFACE.apply(self)
         self.__connectSignalToSlot()
@@ -377,6 +463,7 @@ class TransferInterface(QWidget, TransferTableMixin):
         """
         task = UploadTask(file_name, file_size, local_path, target_dir_id)
         self.upload_tasks.append(task)
+        self._speed_timer.start()
         logger.info("添加上传任务: %s (%.2f MB)", file_name, file_size / 1024 / 1024)
         task.task_id = self._store.add_task(
             "upload",
@@ -394,7 +481,7 @@ class TransferInterface(QWidget, TransferTableMixin):
 
         if self._active_upload_count >= self._max_concurrent_uploads:
             self._pending_upload_queue.append(task)
-            task.status = tr("transfer.status_queued", "排队中")
+            task.status = STATUS_QUEUED
             self.__update_upload_table()
             logger.debug(
                 "上传任务排队: %s (活跃: %d/%d)",
@@ -411,7 +498,8 @@ class TransferInterface(QWidget, TransferTableMixin):
         """启动单个上传线程。"""
         thread = UploadThread(task, self.pan)
         # MD5 校验可能耗时，启动线程前先给出明确的非空状态和初始进度。
-        task.status = tr("transfer.status_validating", "校验中") + " 0%"
+        task.status = STATUS_VALIDATING
+        task.validation_percent = 0
         task.progress = 0
         self.__update_upload_table()
         thread.progress_updated.connect(
@@ -463,6 +551,7 @@ class TransferInterface(QWidget, TransferTableMixin):
         """
         task = DownloadTask(file_name, file_size, file_id, save_path, current_dir_id)
         self.download_tasks.append(task)
+        self._speed_timer.start()
         logger.info(
             "添加下载任务: %s (%.2f MB, id=%s)",
             file_name,
@@ -486,7 +575,7 @@ class TransferInterface(QWidget, TransferTableMixin):
 
         if self._active_download_count >= self._max_concurrent_downloads:
             self._pending_download_queue.append(task)
-            task.status = tr("transfer.status_queued", "排队中")
+            task.status = STATUS_QUEUED
             self.__update_download_table()
             logger.debug(
                 "下载任务排队: %s (活跃: %d/%d)",
@@ -502,20 +591,13 @@ class TransferInterface(QWidget, TransferTableMixin):
     def __start_download_thread(self, task):
         """启动单个下载线程。"""
         thread = DownloadThread(task, self.pan)
-        thread.progress_updated.connect(
-            lambda progress, speed, t=task: self.__update_task_progress(
-                t, progress, speed
-            )
-        )
-        thread.status_updated.connect(
-            lambda status, t=task: self.__update_task_status(t, status)
-        )
-        thread.completed.connect(
-            lambda t=task, th=thread: self.__on_thread_finished(t, th, "download")
-        )
-        thread.error.connect(
-            lambda err, t=task, th=thread: self.__on_thread_error(t, th, err)
-        )
+        task.status = STATUS_DOWNLOADING
+        task.speed = 0.0
+        self.__update_single_task_row(task)
+        thread.progress_updated.connect(self.__download_progress)
+        thread.status_updated.connect(self.__download_status)
+        thread.completed.connect(self.__download_completed)
+        thread.error.connect(self.__download_error)
         self.download_threads.append(thread)
         self._active_download_count += 1
         if task.task_id is not None:
@@ -527,6 +609,34 @@ class TransferInterface(QWidget, TransferTableMixin):
             self._active_download_count,
             self._max_concurrent_downloads,
         )
+
+    @Slot(int, float)
+    def __download_progress(self, progress, speed):
+        thread = self.sender()
+        if thread in self.download_threads:
+            task = thread.task
+            if task.status == STATUS_PAUSED:
+                speed = 0.0
+            self.__update_task_progress(task, progress, speed)
+
+    @Slot(str)
+    def __download_status(self, status):
+        thread = self.sender()
+        if thread in self.download_threads:
+            thread.task.speed = 0.0
+            self.__update_task_status(thread.task, status)
+
+    @Slot()
+    def __download_completed(self):
+        thread = self.sender()
+        if thread in self.download_threads:
+            self.__on_thread_finished(thread.task, thread, "download")
+
+    @Slot(str)
+    def __download_error(self, error):
+        thread = self.sender()
+        if thread in self.download_threads:
+            self.__on_thread_error(thread.task, thread, error)
 
     def __update_task_progress(self, task, progress, speed=0.0):
         """更新任务进度与实时速度（只刷新变更行，避免遍历整表）。"""
@@ -624,6 +734,17 @@ class TransferInterface(QWidget, TransferTableMixin):
             self.__start_next_pending_download()
         # 上传失败保留活动任务记录（含 S3 会话），支持重试续传
         self.__record_history(task, task_type, keep_active=(task_type == "upload"))
+        self.__show_traffic_notice_if_needed(error)
+
+    def __show_traffic_notice_if_needed(self, error):
+        """上传/下载因流量限制失败时展示官方公告（30 秒内只提示一次）。"""
+        if not is_traffic_related_error(error):
+            return
+        now = time.monotonic()
+        if now - self._traffic_notice_shown_at < 30:
+            return
+        self._traffic_notice_shown_at = now
+        show_traffic_limit_notice(self, detail=str(error or ""))
 
     def __cleanup_thread(self, thread, task_type):
         """断开线程所有信号并从列表中移除，释放资源。"""
@@ -687,13 +808,16 @@ class TransferInterface(QWidget, TransferTableMixin):
 
         removed = 0
         for task in list(tasks):
-            if task.status in (tr("transfer.status_completed", "已完成"), tr("transfer.status_cancelled", "已取消"), tr("transfer.status_failed", "失败")):
+            if task.status in (STATUS_COMPLETED, STATUS_CANCELLED, STATUS_FAILED):
                 # 清理关联线程（已完成任务的线程计数已由回调处理，此处仅清理线程资源）
                 for t in list(threads):
                     if t.task is task:
                         self.__cleanup_thread(t, route)
                         break
-                tasks.remove(task)
+                row = tasks.index(task)
+                tasks.pop(row)
+                table = self.uploadTable if route == "upload" else self.downloadTable
+                table.removeRow(row)
                 removed += 1
 
         if removed > 0:
@@ -717,16 +841,19 @@ class TransferInterface(QWidget, TransferTableMixin):
 
     def _pause_task(self, task, task_type):
         """暂停任务"""
+        queue = self._pending_upload_queue if task_type == "upload" else self._pending_download_queue
+        if task in queue:
+            queue.remove(task)
+            self._store.update_task(task.task_id, status=STATUS_PAUSED)
+            task.speed = 0.0
+            self.__update_task_status(task, STATUS_PAUSED)
+            return
         thread_list = (
             self.upload_threads if task_type == "upload" else self.download_threads
         )
         for t in thread_list:
             if t.task is task:
                 t.pause()
-                if task_type == "upload":
-                    self.__update_upload_table()
-                else:
-                    self.__update_download_table()
                 return
 
     def _resume_task(self, task, task_type):
@@ -737,65 +864,52 @@ class TransferInterface(QWidget, TransferTableMixin):
         for t in thread_list:
             if t.task is task:
                 t.resume()
-                if task_type == "upload":
-                    self.__update_upload_table()
-                else:
-                    self.__update_download_table()
                 return
 
-    def _remove_task(self, task, task_type):
-        """删除任务及其关联线程。同时从等待队列中移除（若在队列中）。"""
-        # 移除活动任务时记录历史（已完成/失败任务此前已记录，这里防重复）
-        self.__record_history(task, task_type)
-        # 显式清理活动任务记录（含续传会话），用户删除后不再保留
-        if getattr(task, "task_id", None) is not None:
-            self._store.remove_task(task.task_id)
-            task.task_id = None
-        if task_type == "upload":
-            if task in self.upload_tasks:
-                self.upload_tasks.remove(task)
-                # 查找并清理关联线程
-                thread_found = False
-                for t in list(self.upload_threads):
-                    if t.task is task:
-                        t.cancel()
-                        self.__cleanup_thread(t, "upload")
-                        self._active_upload_count -= 1
-                        thread_found = True
-                        break
-                # 若线程未找到，任务可能在等待队列中——需要从队列移除
-                if not thread_found:
-                    self._remove_from_pending_queue(task, "upload")
-                self.__update_upload_table()
-                if thread_found:
-                    self.__start_next_pending_upload()
-        else:
-            if task in self.download_tasks:
-                self.download_tasks.remove(task)
-                # 查找并清理关联线程
-                thread_found = False
-                for t in list(self.download_threads):
-                    if t.task is task:
-                        t.cancel()
-                        self.__cleanup_thread(t, "download")
-                        self._active_download_count -= 1
-                        thread_found = True
-                        break
-                # 若线程未找到，任务可能在等待队列中——需要从队列移除
-                if not thread_found:
-                    self._remove_from_pending_queue(task, "download")
-                self.__update_download_table()
-                if thread_found:
-                    self.__start_next_pending_download()
+        # 排队时暂停的任务还没有线程，重新按优先级调度。
+        if task.status == STATUS_PAUSED and self.pan:
+            queue = self._pending_upload_queue if task_type == "upload" else self._pending_download_queue
+            queue.append(task)
+            self._store.update_task(task.task_id, status=STATUS_QUEUED)
+            self.__update_task_status(task, STATUS_QUEUED)
+            self._process_pending_queues()
 
-    def _remove_from_pending_queue(self, task, task_type):
-        """从等待队列中移除任务。"""
+    def _remove_task(self, task, task_type):
+        self.__remove_tasks([task], task_type)
+
+    def __remove_tasks(self, selected, task_type):
         if task_type == "upload":
-            if task in self._pending_upload_queue:
-                self._pending_upload_queue.remove(task)
+            tasks, table = self.upload_tasks, self.uploadTable
+            threads, queue = self.upload_threads, self._pending_upload_queue
         else:
-            if task in self._pending_download_queue:
-                self._pending_download_queue.remove(task)
+            tasks, table = self.download_tasks, self.downloadTable
+            threads, queue = self.download_threads, self._pending_download_queue
+
+        removed = set(selected)
+        queue[:] = [task for task in queue if task not in removed]
+        for thread in list(threads):
+            if thread.task in removed:
+                thread.cancel()
+                self.__cleanup_thread(thread, task_type)
+                if task_type == "upload":
+                    self._active_upload_count -= 1
+                else:
+                    self._active_download_count -= 1
+        for row in reversed(range(len(tasks))):
+            task = tasks[row]
+            if task in removed:
+                self.__record_history(task, task_type)
+                if task.task_id is not None:
+                    self._store.remove_task(task.task_id)
+                    task.task_id = None
+                tasks.pop(row)
+                table.removeRow(row)
+        if task_type == "upload":
+            self.__update_upload_table()
+            self.__start_next_pending_upload()
+        else:
+            self.__update_download_table()
+            self.__start_next_pending_download()
 
     @staticmethod
     def _pick_next_pending(queue):
@@ -819,8 +933,8 @@ class TransferInterface(QWidget, TransferTableMixin):
             if task is None:
                 break
             self._pending_upload_queue.remove(task)
-            if task.status == tr("transfer.status_queued", "排队中"):
-                task.status = tr("transfer.status_waiting", "等待中")
+            if task.status == STATUS_QUEUED:
+                task.status = STATUS_WAITING
             self.__start_upload_thread(task)
             started = True
         if started:
@@ -837,8 +951,6 @@ class TransferInterface(QWidget, TransferTableMixin):
             if task is None:
                 break
             self._pending_download_queue.remove(task)
-            if task.status == tr("transfer.status_queued", "排队中"):
-                task.status = tr("transfer.status_waiting", "等待中")
             self.__start_download_thread(task)
             started = True
         if started:
@@ -868,8 +980,9 @@ class TransferInterface(QWidget, TransferTableMixin):
                 self.__cleanup_thread(t, task_type)
                 break
 
-        task.status = tr("transfer.status_waiting", "等待中")
+        task.status = STATUS_WAITING
         task.progress = 0
+        task.speed = 0.0
         task.history_recorded = False
 
         # 重新建立活动任务记录（若此前已清理）
@@ -890,7 +1003,7 @@ class TransferInterface(QWidget, TransferTableMixin):
 
         if task_type == "upload":
             if self._active_upload_count >= self._max_concurrent_uploads:
-                task.status = tr("transfer.status_queued", "排队中")
+                task.status = STATUS_QUEUED
                 self._pending_upload_queue.append(task)
                 self.__update_upload_table()
                 return
@@ -898,7 +1011,7 @@ class TransferInterface(QWidget, TransferTableMixin):
             self.__update_upload_table()
         else:
             if self._active_download_count >= self._max_concurrent_downloads:
-                task.status = tr("transfer.status_queued", "排队中")
+                task.status = STATUS_QUEUED
                 self._pending_download_queue.append(task)
                 self.__update_download_table()
                 return
@@ -916,13 +1029,19 @@ class TransferInterface(QWidget, TransferTableMixin):
     def __update_total_speed(self):
         """汇总当前上传/下载总速度并更新顶栏标签（由 QTimer 周期触发）。"""
         ul_speed = sum(t.speed for t in self.upload_tasks)
-        dl_speed = sum(t.speed for t in self.download_tasks)
+        active = (STATUS_DOWNLOADING, STATUS_RESUMING)
+        dl_speed = sum(
+            thread.task.speed for thread in self.download_threads
+            if thread.task.status in active
+        )
         self.uploadTotalSpeedLabel.setText(
             tr("transfer.total_upload_speed", "↑ 上传 {}").format(format_speed(ul_speed))
         )
         self.downloadTotalSpeedLabel.setText(
             tr("transfer.total_download_speed", "↓ 下载 {}").format(format_speed(dl_speed))
         )
+        if not self.upload_tasks and not self.download_tasks:
+            self._speed_timer.stop()
 
     # ---- 历史记录 ----
 
@@ -968,7 +1087,9 @@ class TransferInterface(QWidget, TransferTableMixin):
                 self.historyTable.setItem(
                     i, 2, QTableWidgetItem(format_file_size(row["file_size"]))
                 )
-                self.historyTable.setItem(i, 3, QTableWidgetItem(row["status"]))
+                self.historyTable.setItem(
+                    i, 3, QTableWidgetItem(transfer_status_text(row["status"]))
+                )
                 # 时间展示（截断毫秒）
                 finished = row["finished_at"] or ""
                 display = str(finished).replace("T", " ").split(".", maxsplit=1)[0]

@@ -1,5 +1,5 @@
-commit=6856224ae96523c01c4d80466670a580ea0daec5
-timestamp=2026-12-01T18:49:17Z
+commit=8db61f0df21b2120feb6c974bbad8d379a39fd0e
+timestamp=2026-12-06T10:00:19Z
 upstream_url=https://github.com/123panNextGen/123pan
 upstream_branch=fluent-dev
-source_ref=v4.0.11
+source_ref=v4.0.11-1-g8db61f0
